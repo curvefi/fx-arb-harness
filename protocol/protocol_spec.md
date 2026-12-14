@@ -227,6 +227,19 @@ entries) and `D`, a report policy's committed geometry, and `report_price` with
 `report_timestamp`, its stored report. Absent, the policy keeps the geometry the
 pool initialized and no stored report.
 
+### Debugging from equalized pool state
+
+To isolate a single arbitrage decision, pass the pool pre-state as
+`pool.historical_state`, set `pool.start_timestamp` and `pool.run.end_timestamp`
+to the event second, and omit the session start override. Supply the matching
+`pool.run.yb_initial_state` for leveraged replay. Use `scalar` with `full_trace`,
+`trace_interval = 1` and `trace_actions = true`. Check the source block and
+timestamp in `effective_inputs` before comparing the side, size and fee against
+the chain. A batch can contain one candidate per checkpoint. Each candidate
+starts independently. Extend the end timestamp to study drift between resets.
+
+### Stopping and checkpoint fees
+
 `early_stop_max_7d_rel_price_diff` (default 0: off) stops a run at the first
 event where the worst 7-day mean relative gap between price scale and event
 price exceeds it; `early_stop_ts` records that time.
@@ -283,7 +296,7 @@ where `q` is the base-plus-excess-capture fee capped at fallback. The native act
 compares a supplied report against withholding it by fully sized net profit;
 only the selected executed branch can update report memory. Repeated or older
 publications cannot replace the cached reference. Newly supplied reports still
-pass the admission-age check (12 s); cached reports expire at `relax_time_s`.
+pass the bank admission-age check (60 s); cached reports expire at `relax_time_s`.
 Reports may come from an independent `price_feed_path`: CSV, or numeric NPZ
 with `ts` (int64/float64 Unix seconds) and `price` (float64). The NPZ
 reader preserves observation timestamps and requires positive prices and strictly
@@ -358,13 +371,9 @@ or the last pool touch is `dustswap_freq_s` old, or once the latest report has
 moved the policy's fallback fee from the stored one,
 `|ln(latest / stored)| >= fallback_fee`. Mode `3` carries only a report the
 policy admits: newer than the stored one, observed within
-`[block - 12 s, block + 6 s]`. With a report bank, mode `3` delivers to the bank
+`[block - 60 s, block + 6 s]`. With a report bank, mode `3` delivers to the bank
 once the bank's report is `dustswap_freq_s` old (or absent), on any block; its
 dust touch needs an untouched block, and the fallback-fee move trigger is off.
-
-`pool.run.driver_crvusd` (`0` default, `1`): with a block tape's rate oracle, the
-`report_lean` price-scale driver observes every report divided by the touch's
-crvUSD rate, like the fee terms, instead of in USD.
 
 `pool.run.end_timestamp` (a positive integer below 2^53, not before the run start)
 ends a candidate's run: events after it are not processed and the run's metrics
@@ -376,8 +385,8 @@ relax time, fast and slow EMA half-lives, trend gate, step cap and report
 lifetime. A touch's price-scale observation is the report (the one submitted
 with the touch, else the stored one) while its age is below the report lifetime,
 else the pool's spot stored by the previous update; it is clamped to
-`[scale / 2, 2 scale]`. Lifetime `0` never uses a report, and a negative
-lifetime uses only a report submitted with the touch.
+`[scale / 2, 2 scale]`. Lifetime `0` always uses the previous spot.
+The lifetime must be between 0 and 14,400 seconds. The step cap is at most 60 bp.
 Its fee component computes `q = min(F, base + capture*max(edge-base,0))`, then
 `(1-w)*q + w*F` with `w = sqrt(clamp(age / relax, 0, 1))`. No usable reference, a
 reference more than 6 s ahead, or age at/above the relax time returns fallback.

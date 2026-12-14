@@ -311,11 +311,10 @@ EventLoopResult<T> run_event_loop_impl(
     set_aggregator_at(result.t_start);
     // A tape rate oracle (oracle_rate.hpp): the crvUSD rate a report delivery reads, set per event, also inside the fast
     // cursor's skip test. Only the fee terms read the report divided by it (report_q): the price-scale driver's ratio
-    // equals it, so the driver observes the undivided (USD) report, or, with driver_crvusd, that report divided by the
-    // touch's rate. Previews are pure; the main loop commits a refresh once a report is delivered.
+    // equals it, so the driver observes the undivided (USD) report. Previews are pure; the main loop commits a refresh
+    // once a report is delivered.
     double report_q = 1.0;
     const auto rq = [&](double price) { return report_q == 1.0 ? price : price / report_q; };
-    if constexpr (std::is_floating_point_v<T>) pool.policy.research.driver_scale = T(1);  // a reused pool starts in USD
     const bool oracle_on = !events.oracle_live.empty();
     if (oracle_on && (events.oracle_live.size() != n_events || events.oracle_cached.size() != n_events ||
                       events.oracle_cached_ts.size() != n_events || events.oracle_rule.size() != 3))
@@ -328,10 +327,7 @@ EventLoopResult<T> run_event_loop_impl(
         const auto read = oracle.preview(static_cast<double>(events.ts[index]), events.oracle_live[index],
                                          events.oracle_cached[index], events.oracle_cached_ts[index]);
         report_q = read.rate;
-        if constexpr (std::is_floating_point_v<T>) {
-            pool.policy.research.driver_ratio = static_cast<T>(report_q);
-            if (cfg.driver_crvusd) pool.policy.research.driver_scale = static_cast<T>(1.0 / report_q);
-        }
+        if constexpr (std::is_floating_point_v<T>) pool.policy.research.driver_ratio = static_cast<T>(report_q);
         return read.refresh;
     };
     // Research: a report bank (report_bank.hpp). Each delivered report is stored with a rate read on chain at the delivery
@@ -804,57 +800,58 @@ EventLoopResult<T> run_event_loop_impl(
     const auto latest_report = [&](size_t index, uint64_t ts) {
         std::pair<double, double> latest{0.0, 0.0};
         const auto take = [&](double price, double timestamp) { latest = {price, timestamp}; };
-        if (fixed_report) visit_offered_reports(index, ts, take);
-        else report_window.at_offset(ts, 0, take, index);
+        const size_t offset = fixed_report ? static_cast<size_t>(offset_value) : 0;
+        report_window.at_offset(ts, offset, take, index);
         return latest;
     };
     // keeper_report 3: due on a block nobody touched yet, holding a report the policy admits (newer than the stored one,
-    // observed within [block - 12 s, block + 6 s] and the run's report age limit), once the stored report or the last
+    // observed within [block - 60 s, block + 6 s] and the run's report age limit), once the stored report or the last
     // touch is dustswap_freq_s old, or the report has moved the fallback fee from the stored one, |ln| >= fallback.
     // In bank mode the keeper delivers to the bank once its reports are dustswap_freq_s old (or absent), whether or not the
     // block was touched; its dust touch is optional and needs an untouched block.
     const auto keeper_due = [&](size_t index, uint64_t ts) {
-        if (bank_on) {
-            if (!keeper_period) return false;
-            const auto [price, timestamp] = latest_report(index, ts);
-            const double block = static_cast<double>(ts);
-            const double max_age = std::min(12.0, pool.policy.research.report_max_age_s);
-            if (!(price > 0.0) || block - timestamp > max_age || timestamp - block > 6.0) return false;
-            return !bank.asset.set || (timestamp > bank.asset.observation && block >= bank.asset.observation + static_cast<double>(icfg.freq_s));
-        }
-        if (!(pool.last_timestamp < ts)) return false;
+        if (bank_on && !keeper_period) return false;
+        if (!bank_on && pool.last_timestamp >= ts) return false;
         const auto [price, timestamp] = latest_report(index, ts);
-        const auto [stored_price, stored_ts] = StoredReport<Pool>::of(pool);
         const double block = static_cast<double>(ts);
-        const double max_age = std::min(12.0, pool.policy.research.report_max_age_s);
-        if (!(price > 0.0) || !(timestamp > stored_ts) || block - timestamp > max_age || timestamp - block > 6.0)
-            return false;
+        const double max_age = std::min(60.0, pool.policy.research.report_max_age_s);
+        if (!(price > 0.0) || block - timestamp > max_age || timestamp - block > 6.0) return false;
+
+        if (bank_on) {
+            return !bank.asset.set || (timestamp > bank.asset.observation &&
+                block >= bank.asset.observation + static_cast<double>(icfg.freq_s));
+        }
+        const auto [stored_price, stored_ts] = StoredReport<Pool>::of(pool);
+        if (!(timestamp > stored_ts)) return false;
         if (keeper_period && (!(stored_price > 0.0) || block >= stored_ts + static_cast<double>(icfg.freq_s) ||
                               ts - pool.last_timestamp >= icfg.freq_s))
             return true;
-        return keeper_move > 0 && (!(stored_price > 0.0) || std::abs(std::log(rq(bank_price(price, timestamp, block)) / stored_price)) >= keeper_move);
+        if (keeper_move <= 0.0) return false;
+        return !(stored_price > 0.0) || std::abs(std::log(rq(price) / stored_price)) >= keeper_move;
     };
     const auto keeper_touch = [&](size_t index, uint64_t ts, bool legacy) {
-        if (bank_on && !(pool.last_timestamp < ts)) {  // a touched block: the bank delivery alone (the pool reads it next block)
-            const double timestamp = latest_report(index, ts).second;
-            if (timestamp > 0) bank_deliver(timestamp, static_cast<double>(ts));
+        const auto [price, timestamp] = latest_report(index, ts);
+        const double block = static_cast<double>(ts);
+        if (bank_on && pool.last_timestamp >= ts) {
+            // A touched block can still receive a standalone bank delivery.
+            if (timestamp > 0) bank_deliver(timestamp, block);
             return;
         }
-        double carried_ts = -1.0;
-        const auto carry = [&](double price, double timestamp) {
-            pool.refresh_policy_context(static_cast<T>(rq(bank_price(price, timestamp, static_cast<double>(ts)))), timestamp);
-            carried_ts = timestamp;
-        };
-        if (fixed_report) visit_offered_reports(index, ts, carry);
-        else report_window.at_offset(ts, 0, carry, index);
+        if (price > 0.0) {
+            const double quote = rq(bank_price(price, timestamp, block));
+            pool.refresh_policy_context(static_cast<T>(quote), timestamp);
+        }
         PoolTransactionSnapshot<Pool> snapshot(pool);
         const bool touched = legacy ? try_idle_tick(pool, icfg, ts, m) : try_keeper_tick(pool, ts, m);
         if (touched) invalidate_edge_inputs();
         else snapshot.restore(pool);
         pool.clear_policy_price_feed();
-        // The keeper's delivery reaches the bank even if its touch fails; the pool reads it now only after a touch, which
-        // keeps the crvUSD oracle write (commit_delivery) tied to an actual pool operation.
-        if (carried_ts >= 0) { bank_deliver(carried_ts, static_cast<double>(ts)); if (touched) bank_refresh(ts); }
+
+        // Bank delivery and the pool touch can succeed independently.
+        if (bank_on && price > 0.0) {
+            bank_deliver(timestamp, block);
+            if (touched) bank_refresh(ts);
+        }
     };
     const bool detailed_on = detailed_logger.enabled();
     const bool user_swap_on = ucfg.enabled();
@@ -954,7 +951,8 @@ EventLoopResult<T> run_event_loop_impl(
         bool may = false;
         visit_offered_reports(index, ts, [&](double price, double timestamp) {
             if (may) return;
-            // Leave invalid reports to set_price_feed, which rejects them.
+            // Defer suspicious inputs to the scalar path. The 12-second lookahead
+            // is a conservative skip limit, independent of policy admission.
             if (!(price > 0.0) || !std::isfinite(timestamp) || timestamp < 0 ||
                 timestamp > static_cast<double>(ts) + 12.0) {
                 may = true;

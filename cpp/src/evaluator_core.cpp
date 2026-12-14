@@ -272,6 +272,52 @@ void extract_metrics_from_pool_result(
     m["steps_per_year"] = years > 0.0 ? static_cast<double>(rm.n_rebalances) / years : -1.0;
 }
 
+// Apply candidate controls once, before both execution and the effective-input trace.
+arb::harness::RunConfig<RealT> resolve_run_config(
+    const SessionConfig<RealT>& session,
+    const arb::pools::PoolOverride<RealT>* candidate,
+    uint64_t pool_start
+) {
+    arb::harness::RunConfig<RealT> run;
+    run.min_swap_frac = session.min_swap_frac;
+    run.max_swap_frac = session.max_swap_frac;
+    run.start_ts = session.start_ts;
+    run.dustswap_freq_s = session.dustswap_freq_s;
+    run.user_swap_freq_s = session.user_swap_freq_s;
+    run.user_swap_size_frac = session.user_swap_size_frac;
+    run.user_swap_thresh = session.user_swap_thresh;
+    run.enable_slippage_probes = session.enable_slippage_probes;
+    run.event_cursor = session.event_cursor;
+    run.early_stop_max_7d_rel_price_diff = session.early_stop_max_7d_rel_price_diff;
+    run.yb_mode = session.yb_mode;
+    run.yb_releverage_fee = session.yb_releverage_fee;
+    run.yb_cash_multiplier = session.yb_cash_multiplier;
+    run.yb_min_net_profit_coin0 = session.yb_min_net_profit_coin0;
+    run.yb_arb = session.yb_arb;
+    run.yb_execution_bps = session.yb_execution_bps;
+    run.yb_self_touch = session.yb_self_touch;
+    run.yb_initial_state = session.yb_initial_state;
+    run.yb_aggregator_ts = session.yb_aggregator_ts;
+    run.yb_aggregator_price = session.yb_aggregator_price;
+
+    if (!candidate) return run;
+
+    run.end_ts = static_cast<uint64_t>(candidate->end_timestamp.value_or(0));
+    if (run.end_ts != 0 && run.end_ts < std::max(run.start_ts, pool_start))
+        throw std::invalid_argument("end_timestamp precedes the run start");
+
+    run.arb_report_max_age_s = candidate->arb_report_max_age_s.value_or(run.arb_report_max_age_s);
+    run.arb_report_count = candidate->arb_report_count.value_or(run.arb_report_count);
+    run.arb_report_random_count = candidate->arb_report_random_count.value_or(run.arb_report_random_count);
+    run.arb_report_offset = candidate->arb_report_offset.value_or(run.arb_report_offset);
+    run.arb_report_rate = candidate->arb_report_rate.value_or(run.arb_report_rate);
+    run.arb_settle_offset_s = static_cast<int>(candidate->arb_settle_offset_s.value_or(run.arb_settle_offset_s));
+    run.keeper_report = static_cast<int>(candidate->keeper_report.value_or(run.keeper_report));
+    run.yb_releverage_fee = candidate->yb_releverage_fee.value_or(run.yb_releverage_fee);
+    if (candidate->yb_initial_state) run.yb_initial_state = candidate->yb_initial_state;
+    return run;
+}
+
 void execute_scenario_job(
     const EvaluationCandidate<RealT>& cand,
     const Scenario<RealT>& scen,
@@ -331,50 +377,7 @@ void execute_scenario_job(
             pool_init.policy_config.n_params = cand.policy_params.size();
         }
 
-        // Construct RunConfig
-        arb::harness::RunConfig<RealT> run_cfg;
-        run_cfg.min_swap_frac = session_cfg.min_swap_frac;
-        run_cfg.max_swap_frac = session_cfg.max_swap_frac;
-        run_cfg.start_ts = session_cfg.start_ts;
-        run_cfg.end_ts = pool_override != nullptr && pool_override->end_timestamp.has_value()
-            ? static_cast<uint64_t>(*pool_override->end_timestamp) : 0;
-        if (run_cfg.end_ts != 0 && run_cfg.end_ts < std::max(run_cfg.start_ts, pool_init.start_ts))
-            throw std::invalid_argument("end_timestamp precedes the run start");
-        run_cfg.dustswap_freq_s = session_cfg.dustswap_freq_s;
-        run_cfg.user_swap_freq_s = session_cfg.user_swap_freq_s;
-        run_cfg.user_swap_size_frac = session_cfg.user_swap_size_frac;
-        run_cfg.user_swap_thresh = session_cfg.user_swap_thresh;
-        run_cfg.arb_report_max_age_s = pool_override != nullptr
-            ? pool_override->arb_report_max_age_s.value_or(RealT(0)) : RealT(0);
-        run_cfg.arb_report_count = pool_override != nullptr
-            ? pool_override->arb_report_count.value_or(RealT(0)) : RealT(0);
-        run_cfg.arb_report_random_count = pool_override != nullptr
-            ? pool_override->arb_report_random_count.value_or(RealT(0)) : RealT(0);
-        run_cfg.arb_report_offset = pool_override != nullptr
-            ? pool_override->arb_report_offset.value_or(RealT(-1)) : RealT(-1);
-        run_cfg.arb_report_rate = pool_override != nullptr
-            ? pool_override->arb_report_rate.value_or(RealT(1)) : RealT(1);
-        run_cfg.arb_settle_offset_s = pool_override != nullptr && pool_override->arb_settle_offset_s.has_value()
-            ? static_cast<int>(*pool_override->arb_settle_offset_s) : -1;
-        run_cfg.keeper_report = pool_override != nullptr ? static_cast<int>(pool_override->keeper_report.value_or(RealT(0))) : 0;
-        run_cfg.driver_crvusd = pool_override != nullptr && pool_override->driver_crvusd.value_or(RealT(0)) == RealT(1);
-        run_cfg.enable_slippage_probes = session_cfg.enable_slippage_probes;
-        run_cfg.event_cursor = session_cfg.event_cursor;
-        run_cfg.early_stop_max_7d_rel_price_diff = session_cfg.early_stop_max_7d_rel_price_diff;
-        run_cfg.yb_mode = session_cfg.yb_mode;
-        run_cfg.yb_releverage_fee =
-            pool_override != nullptr && pool_override->yb_releverage_fee.has_value()
-                ? *pool_override->yb_releverage_fee
-                : session_cfg.yb_releverage_fee;
-        run_cfg.yb_cash_multiplier = session_cfg.yb_cash_multiplier;
-        run_cfg.yb_min_net_profit_coin0 = session_cfg.yb_min_net_profit_coin0;
-        run_cfg.yb_arb = session_cfg.yb_arb;
-        run_cfg.yb_execution_bps = session_cfg.yb_execution_bps;
-        run_cfg.yb_self_touch = session_cfg.yb_self_touch;
-        run_cfg.yb_initial_state = pool_override != nullptr && pool_override->yb_initial_state.has_value()
-            ? pool_override->yb_initial_state : session_cfg.yb_initial_state;
-        run_cfg.yb_aggregator_ts = session_cfg.yb_aggregator_ts;
-        run_cfg.yb_aggregator_price = session_cfg.yb_aggregator_price;
+        auto run_cfg = resolve_run_config(session_cfg, pool_override, pool_init.start_ts);
 
         std::vector<arb::harness::Action<RealT>>* actions_ptr = nullptr;
         std::vector<arb::harness::DetailedEntry<RealT>>* detailed_ptr = nullptr;
@@ -382,6 +385,11 @@ void execute_scenario_job(
 
         if (obs_spec.kind == ObservationKind::FullTrace) {
             auto& effective = sc_res.effective_inputs;
+            if (pool_init.historical_state.enabled) {
+                const auto& checkpoint = pool_init.historical_state;
+                effective["pool.historical_state.source_block"] = checkpoint.source_block;
+                effective["pool.historical_state.source_timestamp"] = checkpoint.source_timestamp;
+            }
             effective["pool.A"] = static_cast<double>(pool_init.A);
             effective["pool.gamma"] = static_cast<double>(pool_init.gamma);
             effective["pool.mid_fee"] = static_cast<double>(pool_init.mid_fee);
@@ -423,7 +431,6 @@ void execute_scenario_job(
             if (run_cfg.arb_settle_offset_s >= 0)
                 effective["pool.run.arb_settle_offset_s"] = static_cast<double>(run_cfg.arb_settle_offset_s);
             if (run_cfg.keeper_report) effective["pool.run.keeper_report"] = static_cast<double>(run_cfg.keeper_report);
-            if (run_cfg.driver_crvusd) effective["pool.run.driver_crvusd"] = 1.0;
             if (run_cfg.end_ts) effective["pool.run.end_timestamp"] = static_cast<double>(run_cfg.end_ts);
             if (run_cfg.yb_initial_state && run_cfg.yb_mode != arb::harness::YbMode::Off) {
                 effective["run.yb_initial_state"] =
